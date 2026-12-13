@@ -130,6 +130,11 @@ has the same exposure there, as it did before.
 Through `--switchboard` this daemon also refuses `set_value` on secure fields, doing nothing,
 unless the operator passes `--switchboard-allow-secure-set-value`. That stops the secret from
 being typed into the app, but the switchboard has already logged the call when it arrives.
+In `scripts/install-prebuilt.sh`, `~/.config/oab-computer/switchboard.secure-set-value` (`allow`)
+-> `--switchboard-allow-secure-set-value` is the sole, closed installer file-derived exception
+(accepted residual risk under the same-user threat model, not a trusted file; see
+[SECURITY.md](../SECURITY.md#switchboard-configuration-boundary-368-375)). Settings affecting dial
+target, credential, or permission profile are permanently forbidden from installer file derivation.
 
 In `observe`, a screenshot still discloses whatever is on screen, but the agent cannot change
 anything.
@@ -170,7 +175,7 @@ the change is reported to the granter.
 | A grant stored as `desktop` (macOS `~/Library/Application Support/oab-computer/grants.json`, Linux `grants.json`) | resumed as `desktop` | kept and re-dialled under its id, as `observe`. `GET /attach` shows `profile: observe`, `requested_profile: desktop` and the `warning`. The file is rewritten with `profile: observe` and the requested name |
 | A grant stored as `sandbox` or an unknown name | dropped | dropped (unchanged, #46) |
 | macOS `--switchboard-profile desktop` (a flag in the LaunchAgent plist) | `desktop` | serves `observe`, prints the warning to the agent log, and logs `switchboard: dialling … as observe (requested desktop)`. Any other unknown value still exits with status 64 |
-| macOS `~/.config/oab-computer/switchboard.profile` containing `desktop` | copied into the plist | the installer writes `--switchboard-profile observe` and prints a warning. It does not edit your file |
+| macOS `~/.config/oab-computer/switchboard.profile` containing `desktop` (pre-#369) | copied into the plist | historically (#59), the installer wrote `--switchboard-profile observe` and printed a warning without editing your file; post-#369, the installer no longer derives `--switchboard-profile` from files, and a sealed `desktop` profile loads as `observe` at runtime |
 | Linux environment and config | no profile setting exists | nothing to migrate |
 
 `requested_profile` is in every grant JSON (it equals `profile` when nothing was mapped).
@@ -207,16 +212,15 @@ duration. On Linux run `oab-computer owner create --runtime wss://… --session 
 (see [linux-setup](linux-setup.md)). An owner grant lives in memory only, is local-only to create, is
 not redialled at launch and is cleared by a restart or reboot, so create it again afterwards. The new
 grant replaces the old one for the same runtime and session. For a switchboard, choose `owner` in the menu bar's Configure…
-(it asks for confirmation), or write `owner` to `~/.config/oab-computer/switchboard.profile`
-and re-run the installer, which bakes the file into the LaunchAgent plist. A hand-edited profile
-file alone does not apply: the daemon ignores it until the menu bar saves again, so a restart
-serves the profile in the plist. To keep `observe` and silence the warning, write `observe` there
-and re-run the installer. The menu bar's Configure… offers only `observe` and `owner`.
+(it asks for confirmation and seals `switchboard.url` and `switchboard.profile` with
+`switchboard.menu-digest`). A hand-edited profile file alone does not apply: the daemon ignores it
+until the menu bar saves again, and the installer does not derive `--switchboard-profile` from
+files (#369). The menu bar's Configure… offers only `observe` and `owner`.
 
 > ⚠ **Residual risk: the switchboard `owner` profile is outside the owner grant model.**
 > A switchboard with profile `owner` serves shell-equivalent tools from an
-> on-disk secret (`switchboard.secret`), with the profile baked into the LaunchAgent plist (on Linux, passed
-> as `--switchboard-profile owner` with `--switchboard-secret-file`). It does
+> on-disk secret (`switchboard.secret`), configured via the menu bar's sealed files or explicit
+> daemon flags (on Linux, passed as `--switchboard-profile owner` with `--switchboard-secret-file`). It does
 > not use the owner table, the local-only creation gate, the 365-day cap or the per-frame currency
 > check, and it has no per-grant revoke route and no lifetime ceiling: it redials for the life of
 > the process. The memory-only, locally created, cleared-on-restart model described here covers owner
