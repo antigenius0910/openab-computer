@@ -6,10 +6,24 @@ public struct ConnectRoomStatus: Equatable, Sendable, Codable {
     public var client: String
     public var kind: String
     public var entryName: String
+    public var from: [String]?
     /// Proves the credential and the room are reachable from this host. It does not prove the agent has loaded the tools.
     public var verified: Bool
     public var verifiedAt: String
     public var note: String?
+
+    public init(session: String, room: String, client: String, kind: String, entryName: String,
+                from: [String]? = nil, verified: Bool, verifiedAt: String, note: String? = nil) {
+        self.session = session
+        self.room = room
+        self.client = client
+        self.kind = kind
+        self.entryName = entryName
+        self.from = from
+        self.verified = verified
+        self.verifiedAt = verifiedAt
+        self.note = note
+    }
 }
 
 public enum ConnectRoomError: Error, Equatable, CustomStringConvertible {
@@ -105,10 +119,41 @@ public actor ConnectRoomManager {
         connections.values.map(\.status).sorted { $0.session < $1.session }
     }
 
-    public func connect(session: String, room: String, kind rawKind: String) async throws -> ConnectRoomStatus {
+    /// Aligned with `openab-sb` `MAX_LABEL_CHARS` (64).
+    static let maxFromEntryLength = 64
+    static let maxFromCount = 32
+
+    /// Trims, validates, and deduplicates an optional sender allowlist preserving order.
+    /// Empty or nil normalizes to nil (unfiltered).
+    static func normalizeFrom(_ raw: [String]?) throws -> [String]? {
+        guard let raw else { return nil }
+        guard raw.count <= maxFromCount else {
+            throw ConnectRoomError.badRequest("from may contain at most \(maxFromCount) entries")
+        }
+        var seen = Set<String>()
+        var out: [String] = []
+        for entry in raw {
+            guard !entry.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+                throw ConnectRoomError.badRequest("from entries must not contain control characters")
+            }
+            let trimmed = entry.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else {
+                throw ConnectRoomError.badRequest("from entries must be non-empty strings")
+            }
+            guard trimmed.count <= maxFromEntryLength else {
+                throw ConnectRoomError.badRequest("from entries must be at most \(maxFromEntryLength) characters")
+            }
+            if seen.insert(trimmed).inserted { out.append(trimmed) }
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    public func connect(session: String, room: String, kind rawKind: String,
+                        from rawFrom: [String]? = nil) async throws -> ConnectRoomStatus {
         guard Self.validSession(session) else {
             throw ConnectRoomError.badRequest("session must be 1-64 characters of [a-z0-9_-]")
         }
+        let from = try Self.normalizeFrom(rawFrom)
         guard let kind = AgentKind(rawValue: rawKind) else {
             throw ConnectRoomError.unsupportedKind("unknown agent kind '\(rawKind)'; supported: agy, opencode, kiro")
         }
@@ -122,7 +167,8 @@ public actor ConnectRoomManager {
         defer { inProgress.remove(session) }
 
         if let existing = connections[session] {
-            if existing.status.room == room, existing.status.kind == kind.rawValue { return existing.status }
+            if existing.status.room == room, existing.status.kind == kind.rawValue,
+               existing.status.from == from { return existing.status }
             try disconnectLocked(session: session)        // switch = disconnect + connect (MVP)
         }
 
@@ -149,12 +195,13 @@ public actor ConnectRoomManager {
         }
 
         let st = ConnectRoomStatus(session: session, room: room, client: client.client, kind: kind.rawValue,
-                                   entryName: entry, verified: true,
+                                   entryName: entry, from: from, verified: true,
                                    verifiedAt: ISO8601DateFormatter().string(from: now()),
                                    note: AgentConfigWriters.note(for: kind))
         connections[session] = Stored(status: st, configPath: writer.path.path)
         try persist()
-        log("connect-room: session \(session) connected to room \(room) as client \(client.client) (\(kind.rawValue))")
+        let filterSuffix = from.map { " [from: \($0.joined(separator: ","))]" } ?? ""
+        log("connect-room: session \(session) connected to room \(room) as client \(client.client) (\(kind.rawValue))\(filterSuffix)")
         return st
     }
 
@@ -197,7 +244,8 @@ public actor ConnectRoomManager {
         }
     }
 
-    /// `initialize`, then a `room_fetch` with `limit: 1`. Note: `room_fetch` advances that client's own read cursor.
+    /// `initialize`, then an unfiltered `room_fetch` with `limit: 1` (reachability/membership probe only).
+    /// Note: `room_fetch` moves that client's own read cursor by up to one message.
     private func verify(room: String, token: String, mcpURL: URL) async throws {
         func rpc(_ body: [String: Any], session: String?) async throws -> (JSONValue, String?) {
             var req = URLRequest(url: mcpURL)
