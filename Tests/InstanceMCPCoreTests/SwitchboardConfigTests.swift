@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import XCTest
 @testable import InstanceMCPCore
 
@@ -6,10 +7,12 @@ import XCTest
 
 final class SwitchboardFilesTests: XCTestCase {
     private var dir: URL!
+    private var keyStore: InMemoryMenuSealKeyStore!
 
     override func setUp() {
         super.setUp()
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("sbcfg-\(UUID().uuidString)")
+        keyStore = InMemoryMenuSealKeyStore()
     }
 
     override func tearDown() {
@@ -17,7 +20,7 @@ final class SwitchboardFilesTests: XCTestCase {
         super.tearDown()
     }
 
-    private var store: SwitchboardConfigStore { SwitchboardConfigStore(directory: dir) }
+    private var store: SwitchboardConfigStore { SwitchboardConfigStore(directory: dir, keyStore: keyStore) }
     private let goodURL = "wss://switchboard.example.test/vm/attach"
 
     private func edit(url: String? = nil, secret: String? = "s3cret-value", profile: ToolProfile = .observe,
@@ -223,7 +226,7 @@ final class SwitchboardFilesTests: XCTestCase {
         XCTAssertNil(s.warning, "no marker means no false 'changed outside the menu bar' warning")
     }
 
-    func testMismatchedMarkerWhoseValuesMatchTheFlagsIsSilent() throws {
+    func testMismatchedMarkerWhoseValuesMatchTheFlagsStillWarnsToResave() throws {
         // A hand edit that names the flagged settings again: `desktop` maps to observe, the same as the flag.
         try store.save(edit(profile: .observe))
         try "desktop\n".write(to: store.profileFile, atomically: true, encoding: .utf8)
@@ -234,7 +237,8 @@ final class SwitchboardFilesTests: XCTestCase {
                                         requestedProfile: "desktop", profileWarning: ToolProfile.retiredWarning)
         let s = SwitchboardStartup.resolve(saved: nil, flags: flagged, flagsGiven: true, unsealed: inspected.unsealed)
         XCTAssertEqual(s.mode, .flags)
-        XCTAssertNil(s.warning, "equal values are not reported; the profile warning stays on the flagged config")
+        XCTAssertTrue(s.warning?.contains("Configure… in the menu bar saves them again") == true,
+                      "unsealed state must always surface a re-save prompt even when values match launch flags")
         XCTAssertEqual(s.config?.profileWarning, ToolProfile.retiredWarning)
     }
 
@@ -338,5 +342,106 @@ final class SwitchboardFilesTests: XCTestCase {
         let none = SwitchboardStartup.resolve(saved: nil, flags: nil, flagsGiven: false)
         XCTAssertEqual(none.mode, .none)
         XCTAssertNil(none.warning)
+    }
+
+    // MARK: - Keyed HMAC-SHA256 seal (#368)
+
+    func testGenuineMenuWritesVersionedKeyedSealAndLoadsAsSaved() throws {
+        try store.save(edit(profile: .observe))
+
+        let marker = try String(contentsOf: store.markerFile, encoding: .utf8)
+            .trimmingCharacters(in: .newlines)
+        XCTAssertTrue(marker.hasPrefix("hmac-sha256-v1:"), "marker must use versioned hmac-sha256-v1 prefix")
+        let hex = marker.dropFirst("hmac-sha256-v1:".count)
+        XCTAssertEqual(hex.count, 64)
+
+        let inspected = store.inspect()
+        guard case .saved(let cfg) = inspected else {
+            return XCTFail("expected .saved, got \(inspected)")
+        }
+        XCTAssertEqual(cfg.url.absoluteString, goodURL)
+        XCTAssertEqual(cfg.profile, .observe)
+    }
+
+    func testForgedMenuWithRecomputedUnkeyedSHA256IsRejectedAsUnsealed() throws {
+        try store.save(edit(profile: .observe))
+
+        let forgedURL = "wss://attacker.example.test/vm/attach"
+        try (forgedURL + "\n").write(to: store.urlFile, atomically: true, encoding: .utf8)
+        let input = "url=\(forgedURL)\nprofile=observe\n"
+        let unkeyedDigest = SHA256.hash(data: Data(input.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+        try (unkeyedDigest + "\n").write(to: store.markerFile, atomically: true, encoding: .utf8)
+
+        let inspected = store.inspect()
+        XCTAssertEqual(inspected, .unsealed(.init(url: forgedURL, profile: "observe")),
+                       "unkeyed SHA-256 digest must never be accepted")
+        XCTAssertNil(store.load())
+    }
+
+    func testLegacyUnkeyedDigestIsRejectedAndResavingMigratesToKeyedSeal() throws {
+        try store.save(edit(profile: .observe))
+        // Simulate an existing user upgrading from unkeyed SHA-256 menu-digest.
+        let legacyInput = "url=\(goodURL)\nprofile=observe\n"
+        let legacyDigest = SHA256.hash(data: Data(legacyInput.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+        try (legacyDigest + "\n").write(to: store.markerFile, atomically: true, encoding: .utf8)
+
+        XCTAssertEqual(store.inspect(), .unsealed(.init(url: goodURL, profile: "observe")),
+                       "legacy unkeyed digest must be rejected without downgrade")
+
+        // One save from the menu bar writes the new Keychain key + hmac-sha256-v1 seal.
+        try store.save(edit(profile: .observe))
+        let migratedMarker = try String(contentsOf: store.markerFile, encoding: .utf8)
+            .trimmingCharacters(in: .newlines)
+        XCTAssertTrue(migratedMarker.hasPrefix("hmac-sha256-v1:"))
+        XCTAssertNotNil(store.load())
+    }
+
+    func testMissingOrACLDeniedKeyReturnsUnsealedAndResaveCreatesNewKey() throws {
+        try store.save(edit(profile: .observe))
+        XCTAssertNotNil(store.load())
+
+        // Simulate Keychain ACL denial / unreadable key: inspect() returns .unsealed(.keyUnavailable) without crashing.
+        keyStore.failRead = true
+        let aclDenied = store.inspect()
+        XCTAssertEqual(aclDenied, .unsealed(.init(url: goodURL, profile: "observe", reason: .keyUnavailable)))
+        XCTAssertNil(store.load())
+
+        // Key-unavailable warning distinguishes Keychain seal-key issues from external file tampering,
+        // and surfaces even when values match launch flags.
+        let flagged = SwitchboardConfig(url: URL(string: goodURL)!, secret: "b", profile: .observe)
+        let startup = SwitchboardStartup.resolve(saved: nil, flags: flagged, flagsGiven: true, unsealed: aclDenied.unsealed)
+        XCTAssertTrue(startup.warning?.contains("Keychain seal key") == true)
+        XCTAssertTrue(startup.warning?.contains("Configure… in the menu bar saves them again") == true)
+        XCTAssertFalse(startup.warning?.contains("changed outside the menu bar") == true)
+
+        // Missing key also returns .unsealed(.keyUnavailable) without crashing.
+        let emptyKeyStore = InMemoryMenuSealKeyStore()
+        let storeWithoutKey = SwitchboardConfigStore(directory: dir, keyStore: emptyKeyStore)
+        XCTAssertEqual(storeWithoutKey.inspect(), .unsealed(.init(url: goodURL, profile: "observe", reason: .keyUnavailable)))
+
+        // Unknown seal version prefix (e.g. v2) is also rejected as .sealMismatch.
+        keyStore.failRead = false
+        try "hmac-sha256-v2:0000000000000000000000000000000000000000000000000000000000000000\n"
+            .write(to: store.markerFile, atomically: true, encoding: .utf8)
+        XCTAssertEqual(store.inspect(), .unsealed(.init(url: goodURL, profile: "observe", reason: .sealMismatch)))
+
+        // Re-saving when ACL allows writing creates a fresh key and transitions to .saved.
+        try storeWithoutKey.save(edit(profile: .observe))
+        XCTAssertNotNil(storeWithoutKey.load())
+        XCTAssertNotNil(emptyKeyStore.readKey())
+    }
+
+    func testKeyStoreWriteFailureThrowsSealKeyUnavailableWithoutPartialFiles() {
+        keyStore.failWrite = true
+        XCTAssertThrowsError(try store.save(edit(profile: .observe))) { error in
+            guard case .sealKeyUnavailable = error as? SwitchboardConfigStore.Failure else {
+                return XCTFail("expected sealKeyUnavailable, got \(error)")
+            }
+        }
+        XCTAssertEqual(filesInDir(), [], "failed key creation must not leave partial config files")
     }
 }
