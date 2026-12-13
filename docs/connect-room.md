@@ -10,7 +10,7 @@ They live on the same listener as `/mcp` and `/attach`, with the same authentica
 
 | Request | Effect |
 | --- | --- |
-| `POST /connect-room` with `{"session": "...", "room": "...", "kind": "agy", "from": ["alice", "bob"]}` | Connect, or switch if the session is already connected to another room, agent kind, or normalized `from` allowlist. `from` is optional (omit or `[]` for unfiltered; max 32 entries, max 64 chars each, no control characters). Repeating the same room, kind, and `from` does nothing. |
+| `POST /connect-room` with `{"session": "...", "room": "...", "kind": "agy", "from": ["alice", "bob"]}` | Connect, or switch if the session is already connected to another room, agent kind, or normalized `from` allowlist. `from` is optional (omit or `[]` for unfiltered; max 32 entries, max 64 chars each, no control characters or commas). Repeating the same room, kind, and `from` does nothing. |
 | `GET /connect-room` | `{"connections": [...]}`: session, room, client, kind, optional `from`, `verified`, `verifiedAt`, and a `note` where one applies. |
 | `DELETE /connect-room/{session}` | Remove the agent-side MCP entry. 404 if the session is not connected. |
 
@@ -20,7 +20,7 @@ Errors are `{"error": "...", "code": "..."}`: `BAD_REQUEST` and `UNSUPPORTED_KIN
 
 1. **Egress check.** `GET <switchboard>/healthz` from this host. If it fails the request fails with `EGRESS_UNREACHABLE`; nothing is written and no other route is tried.
 2. **Credential.** The pre-provisioned client for the room, from `connect-room.json`. The token file must be a regular file with no group or world permission bits.
-3. **Agent MCP entry.** One entry named `oab-room-<room>` is written to the agent's own MCP configuration (table below) pointing at `<switchboard>/mcp`. The optional `from` allowlist is persisted in `connect-room-state.json` and exposed via `GET /connect-room` (it is not written into the MCP URL until `openab-sb` defines a `/mcp?from=` query-default contract).
+3. **Agent MCP entry.** One entry named `oab-room-<room>` is written to the agent's own MCP configuration (table below) pointing at `<switchboard>/mcp` (or `<switchboard>/mcp?from=<allowlist>` when `from` is non-empty, matching `openab-sb#59` where `/mcp?from=` sets the default sender allowlist for `room_fetch` and `room_poll`). The normalized `from` allowlist is also persisted in `connect-room-state.json` and exposed via `GET /connect-room`.
 4. **Verification.** From the daemon, with the session client's token: `initialize`, then an unfiltered `room_fetch` with `limit: 1` (reachability and membership probe only, so verification does not scan past filtered-out backlog). If it fails, the entry is removed again and the request fails. Nothing is left behind.
 
 `verified: true` means the credential and the room are reachable from this host. It does not mean the agent has loaded the tools. Note that `room_fetch` moves that client's own read cursor by up to one message.
